@@ -2,6 +2,8 @@
 // flattened into tables. A buffer argument's struct, a member's struct or
 // array, and an array's element struct or array are indices into the
 // reflection's tables, or -1 for none; a struct's members are contiguous.
+// The runtime builds no reflection, so it is the translator's, of the
+// descriptor the pipeline state was made of.
 
 use super::*;
 use metal2vulkan::reflection::{ArrayType, Binding, StructType};
@@ -208,7 +210,7 @@ pub unsafe extern "C" fn m2v_render_pipeline_reflection(
     if out.is_null() {
         return fail(error, "no reflection to fill", false);
     }
-    let reflection = check!(state.0.compiled_reflection(), error, false);
+    let reflection = check!(state.1.reflection(&Budget::standard()), error, false);
     let mut tables = Tables::default();
     let vertex: Vec<_> = reflection.vertex_bindings().iter().map(|b| tables.argument(b)).collect();
     let fragment: Vec<_> = reflection.fragment_bindings().iter().map(|b| tables.argument(b)).collect();
@@ -236,7 +238,7 @@ pub unsafe extern "C" fn m2v_compute_pipeline_reflection(
     if out.is_null() {
         return fail(error, "no reflection to fill", false);
     }
-    let reflection = check!(state.0.compiled_reflection(), error, false);
+    let reflection = check!(state.1.reflection(&Budget::standard()), error, false);
     let mut tables = Tables::default();
     let kernel: Vec<_> = reflection.bindings().iter().map(|b| tables.argument(b)).collect();
     let (kernel, kernel_count) = leak(kernel);
