@@ -17,22 +17,33 @@ use metal2vulkan::pipeline::{
     ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor,
     VertexBufferLayoutDescriptor, VertexDescriptor,
 };
+use super::indices::{Held, Indices};
 use metal2vulkan_runtime::{
-    BlitCommandEncoder, BlitOption, ClearColor, DepthStencilState, DrawPrimitiveType, LoadAction,
-    Origin, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState, SamplerState,
-    ScissorRect, StoreAction, Texture, TextureDescriptor, Viewport, VisibilityResultMode,
+    BlitCommandEncoder, BlitOption, BufferLayout, ClearColor, DepthStencilState, IndexBuffer,
+    IndexClass, LoadAction, PrimitiveType, Region, RenderCommandEncoder, RenderPassDescriptor, Resource,
+    RenderPipelineState, SamplerState, ScissorRect, StorageMode, StoreAction, Surface, Texture,
+    TextureDescriptor, TexturePlace, Viewport, VisibilityResultMode,
 };
 
-/// A texture, and the dma-buf image under it where the shim made one (`dma_buf.rs`), freed
+/// A texture; the index it holds, given back after it; the `MTLResourceOptions` it was made
+/// with, which the runtime keeps no word of; its device's indices, which its views take theirs
+/// from; and the surface under it where the shim shared one as a dma-buf (`dma_buf.rs`), freed
 /// after the texture.
 pub struct M2vTexture(
     pub(crate) Texture,
+    // Held only to be given back after the texture.
+    #[allow(dead_code)] pub(crate) Option<Held>,
+    pub(crate) u64,
+    pub(crate) Arc<Indices>,
     // Held only to be dropped after the texture.
-    #[allow(dead_code)] pub(crate) Option<Box<super::dma_buf::DmaBufImage>>,
+    #[allow(dead_code)] pub(crate) Option<Surface>,
 );
-pub struct M2vSamplerState(pub(crate) SamplerState);
+/// A sampler state, and the index it holds, given back after it.
+pub struct M2vSamplerState(pub(crate) SamplerState, #[allow(dead_code)] Held);
 pub struct M2vDepthStencilState(DepthStencilState);
-pub struct M2vRenderPipeline(pub(crate) RenderPipelineState);
+/// A render pipeline state, and the descriptor it was made of, which its reflection is built
+/// from: the runtime builds none.
+pub struct M2vRenderPipeline(pub(crate) RenderPipelineState, pub(crate) RenderPipelineDescriptor);
 pub struct M2vRenderEncoder(pub(crate) Option<RenderCommandEncoder>);
 pub struct M2vBlitEncoder(Option<BlitCommandEncoder>);
 
@@ -49,10 +60,9 @@ fn format(value: u32) -> Result<Option<PixelFormat>, String> {
     }
 }
 
-impl From<M2vSize> for Origin {
-    fn from(size: M2vSize) -> Origin {
-        Origin::new(size.width, size.height, size.depth)
-    }
+/// A count or a place as the runtime takes it, 32 bits, or why not.
+pub(crate) fn word(value: u64, what: &str) -> Result<u32, String> {
+    u32::try_from(value).map_err(|_| format!("{what} {value} is past 32 bits"))
 }
 
 #[repr(C)]
@@ -62,10 +72,15 @@ pub struct M2vRegion {
     size: M2vSize,
 }
 
-impl From<M2vRegion> for Region {
-    fn from(region: M2vRegion) -> Region {
-        Region { origin: region.origin.into(), size: region.size.into() }
+impl M2vRegion {
+    fn region(self) -> Result<Region, String> {
+        Ok(Region { origin: self.origin.words("origin")?, size: self.size.words("size")? })
     }
+}
+
+/// A texture place of a blit.
+fn place(slice: u64, level: u64, origin: M2vSize) -> Result<TexturePlace, String> {
+    Ok(TexturePlace { slice: word(slice, "slice")?, level: word(level, "level")?, origin: origin.words("origin")? })
 }
 
 // MARK: Textures
@@ -84,19 +99,43 @@ pub struct M2vTextureDescriptor {
     pub(crate) resource_options: u64,
 }
 
-pub(crate) unsafe fn texture_descriptor(d: &M2vTextureDescriptor) -> Result<TextureDescriptor, String> {
-    let mut descriptor = TextureDescriptor::default();
-    descriptor.texture_type = raw::<TextureType>(d.texture_type, "MTLTextureType")?;
-    descriptor.pixel_format = format(d.pixel_format)?.ok_or("MTLPixelFormatInvalid")?;
-    descriptor.width = d.width;
-    descriptor.height = d.height;
-    descriptor.depth = d.depth;
-    descriptor.mipmap_level_count = d.mipmap_level_count;
-    descriptor.sample_count = d.sample_count;
-    descriptor.array_length = d.array_length;
-    descriptor.usage = raw::<TextureUsage>(d.usage as u32, "MTLTextureUsage")?;
-    descriptor.resource_options = ResourceOptions::from_raw(d.resource_options).map_err(|e| e.to_string())?;
+pub(crate) fn texture_descriptor(d: &M2vTextureDescriptor) -> Result<TextureDescriptor, String> {
+    let texture_type = raw::<TextureType>(d.texture_type, "MTLTextureType")?;
+    let pixel_format = format(d.pixel_format)?.ok_or("MTLPixelFormatInvalid")?;
+    let mut descriptor =
+        TextureDescriptor::new(texture_type, pixel_format, word(d.width, "width")?, word(d.height, "height")?);
+    descriptor.depth = word(d.depth, "depth")?;
+    descriptor.mipmap_level_count = word(d.mipmap_level_count, "mipmap level count")?;
+    descriptor.sample_count = word(d.sample_count, "sample count")?;
+    descriptor.array_length = word(d.array_length, "array length")?;
+    let usage = word(d.usage, "MTLTextureUsage")?;
+    descriptor.usage = raw::<TextureUsage>(usage, "MTLTextureUsage")?;
+    descriptor.storage_mode = match storage_mode(d.resource_options)? {
+        0 => StorageMode::Shared,
+        1 => StorageMode::Managed,
+        2 => StorageMode::Private,
+        _ => StorageMode::Memoryless,
+    };
     Ok(descriptor)
+}
+
+/// The index a texture of `pixel_format` and `usage` takes: one where shaders reach it (shader
+/// read or write, block writes, the unknown usage, which is every usage, or a colour render
+/// target, which a fragment function reads through its attachment), none elsewhere, as the
+/// runtime takes one.
+pub(crate) fn texture_index(
+    indices: &Arc<Indices>,
+    pixel_format: PixelFormat,
+    usage: TextureUsage,
+) -> Result<Option<Held>, String> {
+    let reached = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE | TextureUsage::BLOCK_WRITES_ONLY;
+    let color_target = usage.contains(TextureUsage::RENDER_TARGET)
+        && !metal2vulkan::metal::format::is_depth_stencil(pixel_format);
+    if usage.is_empty() || usage.intersects(reached) || color_target {
+        indices.take(IndexClass::Texture).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 #[no_mangle]
@@ -106,9 +145,13 @@ pub unsafe extern "C" fn m2v_device_new_texture(
     error: *mut *mut c_char,
 ) -> *mut M2vTexture {
     let device = handle!(device, error, ptr::null_mut());
-    let descriptor = handle!(descriptor, error, ptr::null_mut());
-    let descriptor = check!(texture_descriptor(descriptor), error, ptr::null_mut());
-    boxed(M2vTexture(check!(device.device.new_texture(&descriptor), error, ptr::null_mut()), None))
+    let d = handle!(descriptor, error, ptr::null_mut());
+    let descriptor = check!(texture_descriptor(d), error, ptr::null_mut());
+    let index =
+        check!(texture_index(&device.shared.indices, descriptor.pixel_format, descriptor.usage), error, ptr::null_mut());
+    let texture = device.device.new_texture(&descriptor, index.as_ref().map(Held::index));
+    let indices = Arc::clone(&device.shared.indices);
+    boxed(M2vTexture(check!(texture, error, ptr::null_mut()), index, d.resource_options, indices, None))
 }
 
 #[no_mangle]
@@ -122,18 +165,18 @@ pub unsafe extern "C" fn m2v_texture_descriptor_get(
     out: *mut M2vTextureDescriptor,
 ) {
     let (Some(texture), Some(out)) = (texture.as_ref(), out.as_mut()) else { return };
-    let t = &texture.0;
+    let t = texture.0.descriptor();
     *out = M2vTextureDescriptor {
-        texture_type: t.texture_type().as_raw(),
-        pixel_format: t.pixel_format().as_raw(),
-        width: t.width(),
-        height: t.height(),
-        depth: t.depth(),
-        mipmap_level_count: t.mipmap_level_count(),
-        sample_count: t.sample_count(),
-        array_length: t.array_length(),
-        usage: t.usage().as_raw() as u64,
-        resource_options: t.resource_options().raw(),
+        texture_type: t.texture_type.as_raw(),
+        pixel_format: t.pixel_format.as_raw(),
+        width: t.width.into(),
+        height: t.height.into(),
+        depth: t.depth.into(),
+        mipmap_level_count: t.mipmap_level_count.into(),
+        sample_count: t.sample_count.into(),
+        array_length: t.array_length.into(),
+        usage: t.usage.as_raw().into(),
+        resource_options: texture.2,
     };
 }
 
@@ -154,8 +197,10 @@ pub unsafe extern "C" fn m2v_texture_replace_region(
         return fail(error, "bytes is NULL", false);
     }
     let bytes = std::slice::from_raw_parts(bytes.cast::<u8>(), length);
+    let region = check!(region.region(), error, false);
+    let (level, slice) = (check!(word(level, "level"), error, false), check!(word(slice, "slice"), error, false));
     check!(
-        texture.0.replace_region(region.into(), level, slice, bytes, bytes_per_row, bytes_per_image),
+        texture.0.replace_region(region, level, slice, bytes.into(), bytes_per_row, bytes_per_image),
         error,
         false
     );
@@ -179,11 +224,9 @@ pub unsafe extern "C" fn m2v_texture_get_bytes(
         return fail(error, "bytes is NULL", false);
     }
     let bytes = std::slice::from_raw_parts_mut(bytes.cast::<u8>(), length);
-    check!(
-        texture.0.get_bytes(bytes, bytes_per_row, bytes_per_image, region.into(), level, slice),
-        error,
-        false
-    );
+    let region = check!(region.region(), error, false);
+    let (level, slice) = (check!(word(level, "level"), error, false), check!(word(slice, "slice"), error, false));
+    check!(texture.0.get_bytes(bytes, bytes_per_row, bytes_per_image, region, level, slice), error, false);
     true
 }
 
@@ -202,13 +245,19 @@ pub unsafe extern "C" fn m2v_texture_new_view(
     let pixel_format =
         check!(format(pixel_format).and_then(|f| f.ok_or("MTLPixelFormatInvalid".into())), error, ptr::null_mut());
     let texture_type = check!(raw::<TextureType>(texture_type, "MTLTextureType"), error, ptr::null_mut());
-    let view = texture.0.new_texture_view_with_levels_slices(
-        pixel_format,
-        texture_type,
-        first_level..first_level + level_count,
-        first_slice..first_slice + slice_count,
-    );
-    boxed(M2vTexture(check!(view, error, ptr::null_mut()), None))
+    let range = |first: u64, count: u64, what: &str| -> Result<std::ops::Range<u32>, String> {
+        let first = word(first, what)?;
+        Ok(first..first.checked_add(word(count, what)?).ok_or_else(|| format!("{what} past 32 bits"))?)
+    };
+    let levels = check!(range(first_level, level_count, "level"), error, ptr::null_mut());
+    let slices = check!(range(first_slice, slice_count, "slice"), error, ptr::null_mut());
+    // A view takes an index of its own where shaders reach it, by its format and the texture's
+    // usage, as the texture took one.
+    let usage = texture.0.descriptor().usage;
+    let index = check!(texture_index(&texture.3, pixel_format, usage), error, ptr::null_mut());
+    let view = texture.0.new_texture_view(pixel_format, texture_type, levels, slices, index.as_ref().map(Held::index));
+    let indices = Arc::clone(&texture.3);
+    boxed(M2vTexture(check!(view, error, ptr::null_mut()), index, texture.2, indices, None))
 }
 
 // MARK: Samplers
@@ -254,7 +303,9 @@ pub unsafe extern "C" fn m2v_device_new_sampler_state(
         Ok(s)
     };
     let descriptor = check!(build(), error, ptr::null_mut());
-    boxed(M2vSamplerState(check!(device.device.new_sampler_state(&descriptor), error, ptr::null_mut())))
+    let index = check!(device.shared.indices.take(IndexClass::Sampler), error, ptr::null_mut());
+    let sampler = check!(device.device.new_sampler_state(&descriptor, index.index()), error, ptr::null_mut());
+    boxed(M2vSamplerState(sampler, index))
 }
 
 #[no_mangle]
@@ -311,8 +362,7 @@ pub unsafe extern "C" fn m2v_device_new_depth_stencil_state(
         Ok(s)
     };
     let descriptor = check!(build(), error, ptr::null_mut());
-    let state = device.device.new_depth_stencil_state(&descriptor);
-    boxed(M2vDepthStencilState(check!(state, error, ptr::null_mut())))
+    boxed(M2vDepthStencilState(device.device.new_depth_stencil_state(&descriptor)))
 }
 
 #[no_mangle]
@@ -374,9 +424,9 @@ pub struct M2vRenderPipelineDescriptor {
 
 unsafe fn pipeline_descriptor(d: &M2vRenderPipelineDescriptor) -> Result<RenderPipelineDescriptor, String> {
     let vertex = d.vertex_function.as_ref().ok_or("no vertex function")?;
-    let mut p = RenderPipelineDescriptor::new(StageSource::Function(vertex.function.function_descriptor()));
+    let mut p = RenderPipelineDescriptor::new(StageSource::Function(vertex.function_descriptor()));
     if let Some(fragment) = d.fragment_function.as_ref() {
-        p.fragment = Some(StageSource::Function(fragment.function.function_descriptor()));
+        p.fragment = Some(StageSource::Function(fragment.function_descriptor()));
     }
     for (i, c) in d.color_attachments.iter().enumerate() {
         let Some(pixel_format) = format(c.pixel_format)? else { continue };
@@ -433,8 +483,12 @@ pub unsafe extern "C" fn m2v_device_new_render_pipeline_state(
     let device = handle!(device, error, ptr::null_mut());
     let descriptor = handle!(descriptor, error, ptr::null_mut());
     let descriptor = check!(pipeline_descriptor(descriptor), error, ptr::null_mut());
-    let state = device.device.new_render_pipeline_state(&descriptor, &PipelineOptions::default());
-    boxed(M2vRenderPipeline(check!(state, error, ptr::null_mut())))
+    let indices = &device.shared.indices;
+    let mut refused = None;
+    let state = (device.device)
+        .new_render_pipeline_state(&descriptor, |samplers| sampler_ids(indices, samplers, &mut refused))
+        .map_err(|why| refused.take().unwrap_or_else(|| why.to_string()));
+    boxed(M2vRenderPipeline(check!(state, error, ptr::null_mut()), descriptor))
 }
 
 #[no_mangle]
@@ -477,19 +531,32 @@ fn texture_of(texture: *const M2vTexture) -> Option<Texture> {
 }
 
 unsafe fn pass_descriptor(d: &M2vRenderPassDescriptor) -> Result<RenderPassDescriptor, String> {
-    let mut pass = RenderPassDescriptor::new();
-    let load = |raw: u64| LoadAction::from_raw(raw).map_err(|e| e.to_string());
-    let store = |raw: u64| StoreAction::from_raw(raw).map_err(|e| e.to_string());
+    let mut pass = RenderPassDescriptor::default();
+    let load = |raw: u64| match raw {
+        0 => Ok(LoadAction::DontCare),
+        1 => Ok(LoadAction::Load),
+        2 => Ok(LoadAction::Clear),
+        _ => Err(format!("{raw} is not a valid MTLLoadAction")),
+    };
+    let store = |raw: u64| match raw {
+        0 => Ok(StoreAction::DontCare),
+        1 => Ok(StoreAction::Store),
+        2 => Ok(StoreAction::MultisampleResolve),
+        3 => Ok(StoreAction::StoreAndMultisampleResolve),
+        4 => Ok(StoreAction::Unknown),
+        5 => Ok(StoreAction::CustomSampleDepthStore),
+        _ => Err(format!("{raw} is not a valid MTLStoreAction")),
+    };
     for (i, a) in d.color_attachments.iter().enumerate() {
         let c = &mut pass.color_attachments[i];
         c.texture = texture_of(a.texture);
-        c.level = a.level;
-        c.slice = a.slice;
-        c.depth_plane = a.depth_plane;
+        c.level = word(a.level, "level")?;
+        c.slice = word(a.slice, "slice")?;
+        c.depth_plane = word(a.depth_plane, "depth plane")?;
         c.resolve_texture = texture_of(a.resolve_texture);
-        c.resolve_level = a.resolve_level;
-        c.resolve_slice = a.resolve_slice;
-        c.resolve_depth_plane = a.resolve_depth_plane;
+        c.resolve_level = word(a.resolve_level, "resolve level")?;
+        c.resolve_slice = word(a.resolve_slice, "resolve slice")?;
+        c.resolve_depth_plane = word(a.resolve_depth_plane, "resolve depth plane")?;
         c.load_action = load(a.load_action)?;
         c.store_action = store(a.store_action)?;
         c.clear_color = ClearColor::new(a.clear[0], a.clear[1], a.clear[2], a.clear[3]);
@@ -497,9 +564,9 @@ unsafe fn pass_descriptor(d: &M2vRenderPassDescriptor) -> Result<RenderPassDescr
     let a = &d.depth_attachment;
     let depth = &mut pass.depth_attachment;
     depth.texture = texture_of(a.texture);
-    depth.level = a.level;
-    depth.slice = a.slice;
-    depth.depth_plane = a.depth_plane;
+    // A depth or stencil attachment has no depth plane: no 3D texture is of such a format.
+    depth.level = word(a.level, "level")?;
+    depth.slice = word(a.slice, "slice")?;
     depth.resolve_texture = texture_of(a.resolve_texture);
     depth.load_action = load(a.load_action)?;
     depth.store_action = store(a.store_action)?;
@@ -507,18 +574,17 @@ unsafe fn pass_descriptor(d: &M2vRenderPassDescriptor) -> Result<RenderPassDescr
     let a = &d.stencil_attachment;
     let stencil = &mut pass.stencil_attachment;
     stencil.texture = texture_of(a.texture);
-    stencil.level = a.level;
-    stencil.slice = a.slice;
-    stencil.depth_plane = a.depth_plane;
+    stencil.level = word(a.level, "level")?;
+    stencil.slice = word(a.slice, "slice")?;
     stencil.resolve_texture = texture_of(a.resolve_texture);
     stencil.load_action = load(a.load_action)?;
     stencil.store_action = store(a.store_action)?;
     stencil.clear_stencil = a.clear[0] as u32;
     pass.visibility_result_buffer = d.visibility_result_buffer.as_ref().map(|b| b.0.clone());
-    pass.render_target_width = d.render_target_width;
-    pass.render_target_height = d.render_target_height;
-    pass.render_target_array_length = d.render_target_array_length;
-    pass.default_raster_sample_count = d.default_raster_sample_count;
+    pass.render_target_width = word(d.render_target_width, "render target width")?;
+    pass.render_target_height = word(d.render_target_height, "render target height")?;
+    pass.render_target_array_length = word(d.render_target_array_length, "render target array length")?;
+    pass.default_raster_sample_count = word(d.default_raster_sample_count, "default raster sample count")?;
     Ok(pass)
 }
 
@@ -531,7 +597,7 @@ pub unsafe extern "C" fn m2v_command_buffer_render_command_encoder(
     let buffer = handle!(buffer, error, ptr::null_mut());
     let descriptor = handle!(descriptor, error, ptr::null_mut());
     let pass = check!(pass_descriptor(descriptor), error, ptr::null_mut());
-    let encoder = check!(buffer.0.render_command_encoder(&pass), error, ptr::null_mut());
+    let encoder = check!(buffer.buffer.render_command_encoder(&pass), error, ptr::null_mut());
     boxed(M2vRenderEncoder(Some(encoder)))
 }
 
@@ -676,7 +742,14 @@ pub unsafe extern "C" fn m2v_render_encoder_set_viewport(
     error: *mut *mut c_char,
 ) -> bool {
     let encoder = render!(encoder, error);
-    let viewport = Viewport::new(v.origin_x, v.origin_y, v.width, v.height, v.znear, v.zfar);
+    let viewport = Viewport {
+        origin_x: v.origin_x,
+        origin_y: v.origin_y,
+        width: v.width,
+        height: v.height,
+        znear: v.znear,
+        zfar: v.zfar,
+    };
     check!(encoder.set_viewport(viewport), error, false);
     true
 }
@@ -691,7 +764,7 @@ pub unsafe extern "C" fn m2v_render_encoder_set_scissor_rect(
     error: *mut *mut c_char,
 ) -> bool {
     let encoder = render!(encoder, error);
-    check!(encoder.set_scissor_rect(ScissorRect::new(x, y, width, height)), error, false);
+    encoder.set_scissor_rect(ScissorRect { x, y, width, height });
     true
 }
 
@@ -748,7 +821,7 @@ pub unsafe extern "C" fn m2v_render_encoder_set_stencil_reference_values(
     error: *mut *mut c_char,
 ) -> bool {
     let encoder = render!(encoder, error);
-    encoder.set_stencil_reference_values(front, back);
+    encoder.set_stencil_front_back_reference_value(front, back);
     true
 }
 
@@ -775,7 +848,7 @@ pub unsafe extern "C" fn m2v_render_encoder_set_depth_bias(
     error: *mut *mut c_char,
 ) -> bool {
     let encoder = render!(encoder, error);
-    check!(encoder.set_depth_bias(depth_bias, slope_scale, clamp), error, false);
+    encoder.set_depth_bias(depth_bias, slope_scale, clamp);
     true
 }
 
@@ -787,7 +860,12 @@ pub unsafe extern "C" fn m2v_render_encoder_set_visibility_result_mode(
     error: *mut *mut c_char,
 ) -> bool {
     let encoder = render!(encoder, error);
-    let mode = check!(VisibilityResultMode::from_raw(mode), error, false);
+    let mode = match mode {
+        0 => VisibilityResultMode::Disabled,
+        1 => VisibilityResultMode::Boolean,
+        2 => VisibilityResultMode::Counting,
+        _ => return fail(error, format!("{mode} is not a valid MTLVisibilityResultMode"), false),
+    };
     check!(encoder.set_visibility_result_mode(mode, offset), error, false);
     true
 }
@@ -803,7 +881,7 @@ pub unsafe extern "C" fn m2v_render_encoder_draw_primitives(
     error: *mut *mut c_char,
 ) -> bool {
     let encoder = render!(encoder, error);
-    let primitive = check!(DrawPrimitiveType::from_raw(primitive_type), error, false);
+    let primitive = check!(primitive(primitive_type), error, false);
     check!(
         encoder.draw_primitives(primitive, vertex_start, vertex_count, instance_count, base_instance),
         error,
@@ -826,20 +904,12 @@ pub unsafe extern "C" fn m2v_render_encoder_draw_indexed_primitives(
     error: *mut *mut c_char,
 ) -> bool {
     let encoder = render!(encoder, error);
-    let primitive = check!(DrawPrimitiveType::from_raw(primitive_type), error, false);
+    let primitive = check!(primitive(primitive_type), error, false);
     let index_type = check!(raw::<IndexType>(index_type, "MTLIndexType"), error, false);
     let index_buffer = handle!(index_buffer, error, false);
+    let indices = IndexBuffer { buffer: &index_buffer.0, offset: index_buffer_offset, index_type };
     check!(
-        encoder.draw_indexed_primitives(
-            primitive,
-            index_count,
-            index_type,
-            &index_buffer.0,
-            index_buffer_offset,
-            instance_count,
-            base_vertex,
-            base_instance
-        ),
+        encoder.draw_indexed_primitives(primitive, index_count, indices, instance_count, base_vertex, base_instance),
         error,
         false
     );
@@ -855,7 +925,7 @@ pub unsafe extern "C" fn m2v_render_encoder_draw_primitives_indirect(
     error: *mut *mut c_char,
 ) -> bool {
     let encoder = render!(encoder, error);
-    let primitive = check!(DrawPrimitiveType::from_raw(primitive_type), error, false);
+    let primitive = check!(primitive(primitive_type), error, false);
     let indirect = handle!(indirect_buffer, error, false);
     check!(encoder.draw_primitives_indirect(primitive, &indirect.0, indirect_buffer_offset), error, false);
     true
@@ -873,19 +943,13 @@ pub unsafe extern "C" fn m2v_render_encoder_draw_indexed_primitives_indirect(
     error: *mut *mut c_char,
 ) -> bool {
     let encoder = render!(encoder, error);
-    let primitive = check!(DrawPrimitiveType::from_raw(primitive_type), error, false);
+    let primitive = check!(primitive(primitive_type), error, false);
     let index_type = check!(raw::<IndexType>(index_type, "MTLIndexType"), error, false);
     let index_buffer = handle!(index_buffer, error, false);
     let indirect = handle!(indirect_buffer, error, false);
+    let indices = IndexBuffer { buffer: &index_buffer.0, offset: index_buffer_offset, index_type };
     check!(
-        encoder.draw_indexed_primitives_indirect(
-            primitive,
-            index_type,
-            &index_buffer.0,
-            index_buffer_offset,
-            &indirect.0,
-            indirect_buffer_offset
-        ),
+        encoder.draw_indexed_primitives_indirect(primitive, indices, &indirect.0, indirect_buffer_offset),
         error,
         false
     );
@@ -899,7 +963,7 @@ pub unsafe extern "C" fn m2v_render_encoder_end(encoder: *mut M2vRenderEncoder, 
     }
     let encoder = Box::from_raw(encoder);
     let Some(encoder) = encoder.0 else { return fail(error, "the encoder already ended", false) };
-    check!(encoder.end_encoding(), error, false);
+    encoder.end_encoding();
     true
 }
 
@@ -911,7 +975,7 @@ pub unsafe extern "C" fn m2v_command_buffer_blit_command_encoder(
     error: *mut *mut c_char,
 ) -> *mut M2vBlitEncoder {
     let buffer = handle!(buffer, error, ptr::null_mut());
-    boxed(M2vBlitEncoder(Some(check!(buffer.0.blit_command_encoder(), error, ptr::null_mut()))))
+    boxed(M2vBlitEncoder(Some(check!(buffer.buffer.blit_command_encoder(), error, ptr::null_mut()))))
 }
 
 #[no_mangle]
@@ -928,12 +992,22 @@ macro_rules! blit {
     };
 }
 
+/// `MTLPrimitiveType`: point, line, line strip, triangle and triangle strip, the types the
+/// runtime draws.
+fn primitive(raw: u64) -> Result<PrimitiveType, String> {
+    u32::try_from(raw)
+        .ok()
+        .and_then(|raw| PrimitiveType::try_from(raw).ok())
+        .ok_or_else(|| format!("{raw} is not an MTLPrimitiveType the runtime draws"))
+}
+
 fn blit_option(raw: u64) -> Result<BlitOption, String> {
     match raw {
         0 => Ok(BlitOption::None),
         1 => Ok(BlitOption::DepthFromDepthStencil),
         2 => Ok(BlitOption::StencilFromDepthStencil),
-        4 => Ok(BlitOption::RowLinearPVRTC),
+        // The runtime makes no PVRTC texture.
+        4 => Err("MTLBlitOptionRowLinearPVRTC is not offered".into()),
         _ => Err(format!("{raw} is not a valid MTLBlitOption")),
     }
 }
@@ -978,19 +1052,12 @@ pub unsafe extern "C" fn m2v_blit_encoder_copy_buffer_to_texture(
     let source = handle!(source, error, false);
     let destination = handle!(destination, error, false);
     let options = check!(blit_option(options), error, false);
+    let layout =
+        BufferLayout { offset: source_offset, bytes_per_row: source_bytes_per_row, bytes_per_image: source_bytes_per_image };
+    let size = check!(source_size.words("size"), error, false);
+    let to = check!(place(destination_slice, destination_level, destination_origin), error, false);
     check!(
-        encoder.copy_from_buffer_to_texture(
-            &source.0,
-            source_offset,
-            source_bytes_per_row,
-            source_bytes_per_image,
-            source_size.into(),
-            &destination.0,
-            destination_slice,
-            destination_level,
-            destination_origin.into(),
-            options
-        ),
+        encoder.copy_from_buffer_with_options(&source.0, layout, size, &destination.0, to, options),
         error,
         false
     );
@@ -1016,19 +1083,15 @@ pub unsafe extern "C" fn m2v_blit_encoder_copy_texture_to_buffer(
     let source = handle!(source, error, false);
     let destination = handle!(destination, error, false);
     let options = check!(blit_option(options), error, false);
+    let from = check!(place(source_slice, source_level, source_origin), error, false);
+    let size = check!(source_size.words("size"), error, false);
+    let layout = BufferLayout {
+        offset: destination_offset,
+        bytes_per_row: destination_bytes_per_row,
+        bytes_per_image: destination_bytes_per_image,
+    };
     check!(
-        encoder.copy_from_texture_to_buffer(
-            &source.0,
-            source_slice,
-            source_level,
-            source_origin.into(),
-            source_size.into(),
-            &destination.0,
-            destination_offset,
-            destination_bytes_per_row,
-            destination_bytes_per_image,
-            options
-        ),
+        encoder.copy_from_texture_to_buffer_with_options(&source.0, from, size, &destination.0, layout, options),
         error,
         false
     );
@@ -1052,21 +1115,10 @@ pub unsafe extern "C" fn m2v_blit_encoder_copy_texture_to_texture(
     let encoder = blit!(encoder, error);
     let source = handle!(source, error, false);
     let destination = handle!(destination, error, false);
-    check!(
-        encoder.copy_from_texture_to_texture(
-            &source.0,
-            source_slice,
-            source_level,
-            source_origin.into(),
-            source_size.into(),
-            &destination.0,
-            destination_slice,
-            destination_level,
-            destination_origin.into()
-        ),
-        error,
-        false
-    );
+    let from = check!(place(source_slice, source_level, source_origin), error, false);
+    let size = check!(source_size.words("size"), error, false);
+    let to = check!(place(destination_slice, destination_level, destination_origin), error, false);
+    check!(encoder.copy_from_texture(&source.0, from, size, &destination.0, to), error, false);
     true
 }
 
@@ -1107,8 +1159,8 @@ pub unsafe extern "C" fn m2v_blit_encoder_synchronize_resource(
 ) -> bool {
     let encoder = blit!(encoder, error);
     let result = match (buffer.as_ref(), texture.as_ref()) {
-        (Some(buffer), _) => encoder.synchronize_resource((&buffer.0).into()),
-        (None, Some(texture)) => encoder.synchronize_resource((&texture.0).into()),
+        (Some(buffer), _) => encoder.synchronize_resource(Resource::Buffer(&buffer.0)),
+        (None, Some(texture)) => encoder.synchronize_resource(Resource::Texture(&texture.0)),
         (None, None) => return fail(error, "no resource", false),
     };
     check!(result, error, false);
@@ -1122,7 +1174,7 @@ pub unsafe extern "C" fn m2v_blit_encoder_end(encoder: *mut M2vBlitEncoder, erro
     }
     let encoder = Box::from_raw(encoder);
     let Some(encoder) = encoder.0 else { return fail(error, "the encoder already ended", false) };
-    check!(encoder.end_encoding(), error, false);
+    encoder.end_encoding();
     true
 }
 
@@ -1149,13 +1201,14 @@ pub unsafe extern "C" fn m2v_function_vertex_attributes(
     attributes: *mut *mut M2vAttribute,
 ) -> i64 {
     let Some(function) = function.as_ref() else { return -1 };
-    let Ok(Some(list)) = function.function.vertex_attributes() else { return -1 };
+    let Ok(properties) = function.properties() else { return -1 };
+    let Some(list) = properties.vertex_attributes() else { return -1 };
     let out: Vec<M2vAttribute> = list
         .iter()
         .map(|a| M2vAttribute {
             name: c_string(a.name()),
             attribute_index: a.attribute_index(),
-            attribute_type: a.attribute_type().as_raw(),
+            attribute_type: a.attribute_type().as_raw() as u32,
             active: a.is_active(),
             patch_data: a.is_patch_data(),
             patch_control_point_data: a.is_patch_control_point_data(),
@@ -1193,8 +1246,9 @@ pub unsafe extern "C" fn m2v_compute_encoder_memory_barrier(
     let Some(encoder) = encoder.as_mut().and_then(|e| e.0.as_mut()) else {
         return fail(error, "the encoder is NULL or ended", false);
     };
-    let scope = check!(raw::<metal2vulkan::metal::BarrierScope>(scope as u32, "MTLBarrierScope"), error, false);
-    encoder.memory_barrier_with_scope(scope);
+    // One global barrier whatever the scope, as the runtime records it.
+    check!(raw::<metal2vulkan::metal::BarrierScope>(scope as u32, "MTLBarrierScope"), error, false);
+    encoder.memory_barrier();
     true
 }
 
