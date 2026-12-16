@@ -3022,7 +3022,10 @@ fn module_level_metadata_decodes() {
         let o1 = node(b, &[S("air.compile.denorms_disable")]);
         let o2 = node(b, &[S("air.compile.fast_math_enable")]);
         let o3 = node(b, &[S("air.compile.framebuffer_fetch_disable")]);
-        b.named_md("air.compile_options", &[o1, o2, o3]);
+        let o4 = node(b, &[S("air.compile.native_double_disable")]);
+        let o5 = node(b, &[S("air.compile.native_long_long_disable")]);
+        let o6 = node(b, &[S("air.compile.native_wide_vectors_disable")]);
+        b.named_md("air.compile_options", &[o1, o2, o3, o4, o5, o6]);
         let f1 = node(b, &[I(7), S("air.max_textures"), I(128)]);
         let f2 = node(b, &[I(1), S("wchar_size"), I(4)]);
         b.named_md("llvm.module.flags", &[f1, f2]);
@@ -3052,6 +3055,9 @@ fn module_level_metadata_decodes() {
             fast_math: Some(true),
             denorms_disable: true,
             framebuffer_fetch: Some(false),
+            native_double_disable: true,
+            native_long_long_disable: true,
+            native_wide_vectors_disable: true,
         }
     );
     assert_eq!(abi.limits.max_textures, Some(128));
@@ -3074,12 +3080,18 @@ fn a_repeated_compile_option_states_it_once() {
         "air.compile.denorms_disable",
         "air.compile.fast_math_enable",
         "air.compile.framebuffer_fetch_disable",
+        "air.compile.native_double_disable",
+        "air.compile.native_long_long_disable",
+        "air.compile.native_wide_vectors_disable",
     ];
     let twice: Vec<&str> = once.iter().chain(once.iter()).copied().collect();
     let want = CompileOptions {
         fast_math: Some(true),
         denorms_disable: true,
         framebuffer_fetch: Some(false),
+        native_double_disable: true,
+        native_long_long_disable: true,
+        native_wide_vectors_disable: true,
     };
     assert_eq!(options(&once).unwrap(), want);
     assert_eq!(options(&twice).unwrap(), want);
@@ -3096,6 +3108,9 @@ fn a_repeated_compile_option_states_it_once() {
             fast_math: Some(false),
             denorms_disable: true,
             framebuffer_fetch: None,
+            native_double_disable: false,
+            native_long_long_disable: false,
+            native_wide_vectors_disable: false,
         }
     );
 }

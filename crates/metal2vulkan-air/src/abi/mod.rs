@@ -232,6 +232,14 @@ pub struct CompileOptions {
     pub denorms_disable: bool,
     /// `air.compile.framebuffer_fetch_enable` / `_disable`.
     pub framebuffer_fetch: Option<bool>,
+    /// `air.compile.native_double_disable`. This and the two below say what the compiler did
+    /// not have when it built the module; its code already reflects that, so lowering reads
+    /// nothing from them.
+    pub native_double_disable: bool,
+    /// `air.compile.native_long_long_disable`.
+    pub native_long_long_disable: bool,
+    /// `air.compile.native_wide_vectors_disable`.
+    pub native_wide_vectors_disable: bool,
 }
 
 /// The `air.max_*` module flags: the argument-table sizes the module was compiled against.
