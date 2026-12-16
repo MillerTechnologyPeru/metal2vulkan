@@ -62,7 +62,7 @@ fn dma_buf_texture(
     let index = texture_index(&shared.indices, metal.pixel_format, metal.usage)?;
     let planes = [PlaneSpec { descriptor: metal, index: index.as_ref().map(Held::index), rows_below: 0 }];
     // Any pitch and start: the importer takes the driver's.
-    let spec = SurfaceSpec { handle: ExportHandle::DmaBuf, pitch_multiple: 1, start_multiple: 1, planes: &planes };
+    let spec = SurfaceSpec::new(ExportHandle::DmaBuf, &planes);
     let (surface, export) = shared.device.new_exported_surface(&spec).map_err(|e| e.to_string())?;
     // The other API's first access waits for the surface's making, which this has go now.
     surface.wait_until_ready().map_err(|e| e.to_string())?;
