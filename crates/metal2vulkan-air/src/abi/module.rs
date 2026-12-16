@@ -347,6 +347,18 @@ fn compile_options(
                 c.denorms_disable = true;
                 continue;
             }
+            b"air.compile.native_double_disable" => {
+                c.native_double_disable = true;
+                continue;
+            }
+            b"air.compile.native_long_long_disable" => {
+                c.native_long_long_disable = true;
+                continue;
+            }
+            b"air.compile.native_wide_vectors_disable" => {
+                c.native_wide_vectors_disable = true;
+                continue;
+            }
             _ => return Err(site.unknown(key, saw_str(option))),
         };
         if slot.is_some_and(|stated| stated != value) {
